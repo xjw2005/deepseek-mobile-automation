@@ -104,7 +104,9 @@ function createFeishuRecords(baseToken, tableId, fields, rows, dryRun = false) {
           encoding: 'utf8',
           maxBuffer: 50 * 1024 * 1024,
         });
-        return JSON.parse(result);
+        const jsonStart = result.indexOf('{');
+        if (jsonStart < 0) throw new Error(`lark-cli returned no JSON: ${result}`);
+        return JSON.parse(result.slice(jsonStart));
       } catch (err) {
         // Transient lark-cli/Feishu hiccup (empty or non-JSON output): retry with backoff.
         lastError = err;

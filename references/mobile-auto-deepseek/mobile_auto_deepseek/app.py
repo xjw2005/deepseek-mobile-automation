@@ -887,7 +887,7 @@ def find_scroll_to_bottom_button(nodes: list[dict]) -> dict | None:
             continue
         width = bounds["right"] - bounds["left"]
         height = bounds["bottom"] - bounds["top"]
-        if 100 <= width <= 220 and 100 <= height <= 180 and 420 <= bounds["centerX"] <= 660 and 1450 <= bounds["centerY"] <= 1900:
+        if 100 <= width <= 220 and 100 <= height <= 220 and 800 <= bounds["centerX"] <= 1080 and 1450 <= bounds["centerY"] <= 1980:
             candidates.append(node)
     if not candidates:
         return None
@@ -1085,14 +1085,19 @@ def click_context_share(adb: AdbClient, output_dir: str, menu_nodes: list[dict] 
 
 
 def scroll_to_share_button(adb: AdbClient, max_scrolls: int = 8) -> dict | None:
-    """Scroll until the answer-level share button is visible."""
+    """Scroll until the answer-level share button is visible.
+
+    优先点击悬浮的"滑动到底部"按钮直接跳到底部；该按钮不存在时才退回逐次上滑。
+    """
     for index in range(max_scrolls + 1):
         nodes = dump_nodes(adb)
         btn = find_share_button(nodes)
         if btn:
             return btn
         if index < max_scrolls:
-            swipe_up(adb)
+            jump = tap_scroll_to_bottom_button(adb, nodes)
+            if not jump:
+                swipe_up(adb)
     return None
 
 
@@ -1156,15 +1161,25 @@ def read_clipboard_via_paste(adb: AdbClient, output_dir: str, label: str) -> dic
         return {"text": "", "urls": [], "clearOk": False, "error": "input_not_found"}
     x, y = center(input_nodes[-1])
     adb.tap(x, y)
-    time.sleep(0.06)
-    clear_focused_input(adb, verify=False)
-    adb.keyevent(279)
     time.sleep(0.15)
-    pasted_nodes = dump_nodes(adb)
-    texts = [node.get("text", "") for node in find_input_nodes(pasted_nodes) if node.get("text", "")]
-    text = texts[0] if texts else ""
-    clear_ok = clear_focused_input(adb, verify=False, fallback_chars=max(80, len(text) + 10 if text else 80))
-    return {"text": text, "urls": extract_urls(text), "clearOk": clear_ok}
+    clear_focused_input(adb, verify=False)
+    time.sleep(0.1)
+    adb.keyevent(279)
+    text = ""
+    urls = []
+    for _ in range(6):
+        time.sleep(0.2)
+        pasted_nodes = dump_nodes(adb)
+        texts = [node.get("text", "") for node in find_input_nodes(pasted_nodes) if node.get("text", "")]
+        candidate = texts[0] if texts else ""
+        candidate_urls = [url for url in extract_urls(candidate) if url.startswith("https://chat.deepseek.com/share/")]
+        if candidate:
+            text = candidate
+        if candidate_urls:
+            urls = candidate_urls
+            break
+    clear_ok = clear_focused_input(adb, verify=True, fallback_chars=max(80, len(text) + 10 if text else 80))
+    return {"text": text, "urls": urls, "clearOk": clear_ok}
 
 
 def finish_share_after_open(adb: AdbClient, output_dir: str, share_open: dict, method: str) -> dict:
@@ -1201,22 +1216,26 @@ def _tap_text_node(adb: AdbClient, output_dir: str, label: str, candidate_texts:
     DeepSeek 的分享按钮、"创建链接"、"创建并复制"多为 text/content-desc 命中但
     clickable=false（真正可点的是其祖先容器），因此统一走 containing_clickable_node 兜底。
     """
-    dump_xml(adb, output_dir, f"share-{label}-before")
-    nodes = dump_nodes(adb)
     hit = None
-    for node in nodes:
-        text = node.get("text", "") + node.get("content_desc", "")
-        if not any(kw in text for kw in candidate_texts):
-            continue
-        bounds = node.get("parsedBounds")
-        if not bounds:
-            continue
-        if bounds["centerY"] < min_center_y:
-            continue
-        hit = node
-        break
+    nodes = []
+    for attempt in range(5):
+        dump_xml(adb, output_dir, f"share-{label}-before-{attempt + 1}")
+        nodes = dump_nodes(adb)
+        candidates = []
+        for node in nodes:
+            text = node.get("text", "") + node.get("content_desc", "")
+            if not any(kw in text for kw in candidate_texts):
+                continue
+            bounds = node.get("parsedBounds")
+            if not bounds or bounds["centerY"] < min_center_y:
+                continue
+            candidates.append(node)
+        if candidates:
+            hit = sorted(candidates, key=lambda node: node["parsedBounds"]["centerY"])[-1]
+            break
+        time.sleep(0.3)
     if not hit:
-        return {"ok": False, "error": f"{label}_not_found"}
+        return {"ok": False, "error": f"{label}_not_found", "attempts": 5}
     target = containing_clickable_node(nodes, hit) or hit
     x, y = center(target)
     adb.tap(x, y)
@@ -1231,11 +1250,15 @@ def read_share_url_from_screen(adb: AdbClient, output_dir: str) -> list[str]:
     urls: list[str] = []
     for node in nodes:
         for field in ("text", "content_desc"):
-            urls.extend(extract_urls_from_text(node.get(field, "") or ""))
+            urls.extend(
+                url
+                for url in extract_urls_from_text(node.get(field, "") or "")
+                if url.startswith("https://chat.deepseek.com/share/")
+            )
     return list(dict.fromkeys(urls))
 
 
-def extract_answer_share_link(adb: AdbClient, output_dir: str, max_scrolls: int = 8) -> dict:
+def extract_answer_share_link(adb: AdbClient, output_dir: str, max_scrolls: int = 12) -> dict:
     """Extract the DeepSeek answer share link.
 
     实测流程（U2，2026-06-20）：

@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -23,6 +24,10 @@ from .result_writer import write_result
 from .source_extractor_bridge import ExtractorOptions, run_source_extractor
 from .task_schema import load_task, normalize_task, summarize_task
 from .time_utils import now_iso, stamp
+
+
+class ConsecutiveFailureAbort(RuntimeError):
+    """Raised when too many consecutive question failures occur in a row."""
 
 
 def thinking_force_requested(value: object) -> bool:
@@ -70,6 +75,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--base-start", type=int, help="1-based start row in Feishu Base, inclusive.")
     parser.add_argument("--base-end", type=int, help="1-based end row in Feishu Base, inclusive.")
     parser.add_argument("--base-limit", type=int, default=50)
+    parser.add_argument("--interval-ms", type=int, help="Wait this many milliseconds after each completed question.")
     parser.add_argument("--source-limit", type=int, default=2, help="How many sources to collect per question.")
     parser.add_argument("--platform", default="DeepSeek")
     parser.add_argument("--lark-cli", default="lark-cli")
@@ -441,6 +447,7 @@ def _run_task_locked(task: dict, adb: AdbClient, writeback_context: dict | None 
     }
     output = task["output"]
     writebacks = []
+    consecutive_failures = 0
     _ts = time.monotonic()
     ensure_result = ensure_app(adb)
     task_ensure_ms = int((time.monotonic() - _ts) * 1000)
@@ -470,6 +477,21 @@ def _run_task_locked(task: dict, adb: AdbClient, writeback_context: dict | None 
             session_out["results"].append(result)
             partial = {**aggregate, "sessions": [*aggregate["sessions"], session_out], "finishedAt": now_iso()}
             write_result(output, partial)
+            if result.get("status") == "failed":
+                consecutive_failures += 1
+            else:
+                consecutive_failures = 0
+            run_logger.info("[%s#%d] consecutive_failures=%d (status=%s)", session["sessionName"], question_index, consecutive_failures, result.get("status"))
+            if consecutive_failures >= 3:
+                aggregate["sessions"].append(session_out)
+                write_result(output, aggregate, finished=True)
+                run_logger.error(
+                    "Aborting: %d consecutive question failures, last at [%s#%d]",
+                    consecutive_failures, session["sessionName"], question_index,
+                )
+                raise ConsecutiveFailureAbort(
+                    f"{consecutive_failures} consecutive failures; aborted at {session['sessionName']}#{question_index}"
+                )
             interval_ms = int(task["options"].get("intervalMs", 0))
             if interval_ms:
                 time.sleep(interval_ms / 1000)
@@ -511,6 +533,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("Provide --task or Feishu Base flags.")
     if args.base_start is not None and args.base_start < 1:
         raise ValueError("--base-start must be an integer >= 1.")
+    if args.interval_ms is not None and args.interval_ms < 0:
+        raise ValueError("--interval-ms must be an integer >= 0.")
     if args.base_end is not None and args.base_end < 1:
         raise ValueError("--base-end must be an integer >= 1.")
     if args.base_start is not None and args.base_end is not None and args.base_end < args.base_start:
@@ -556,6 +580,8 @@ def main() -> None:
         task.setdefault("options", {})["collectAccount"] = args.collect_account
     if args.capture_round:
         task.setdefault("options", {})["captureRound"] = args.capture_round
+    if args.interval_ms is not None:
+        task.setdefault("options", {})["intervalMs"] = args.interval_ms
     if args.source_limit:
         task.setdefault("options", {})["sourceLimit"] = args.source_limit
     if args.link_only:
@@ -591,10 +617,14 @@ def main() -> None:
         raise ValueError("No Feishu rows selected. Check 是否本次采集.")
     writeback_context = None
     if loaded.get("source") == "feishu-base":
+        writeback_base = dict(loaded["base"])
+        if args.source_base_token:
+            writeback_base["baseToken"] = args.source_base_token
         planned = planned_writeback(task, True, answer_table_id=args.answer_table_id, source_table_id=args.source_table_id)
         writeback_context = {
             "enabled": args.writeback,
-            "base": loaded["base"],
+            "base": writeback_base,
+            "inputBase": loaded["base"],
             "markCollected": args.mark_collected,
             "collectAccount": args.collect_account or task.get("options", {}).get("collectAccount"),
             "captureRound": args.capture_round or task.get("options", {}).get("captureRound"),
@@ -645,7 +675,11 @@ def main() -> None:
             "tableId": table_id,
             "options": extractor_options,
         }
-    output = run_task(task, writeback_context, source_extractor_context)
+    try:
+        output = run_task(task, writeback_context, source_extractor_context)
+    except ConsecutiveFailureAbort as exc:
+        print(json.dumps({"status": "aborted_consecutive_failures", "error": str(exc)}, ensure_ascii=False, indent=2))
+        sys.exit(2)
     print(json.dumps({"status": "finished", "output": output}, ensure_ascii=False, indent=2))
 
 

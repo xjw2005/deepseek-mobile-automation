@@ -467,7 +467,7 @@ def write_feishu_result(writeback_context: dict, source_session: dict, result: d
     source_record_id = (source_session.get("meta") or {}).get("feishuRecordId")
     if writeback_context.get("markCollected") and rows["answerRows"] and source_record_id:
         try:
-            source_update_result = update_feishu_task_rows(base, [source_record_id], lark_cli, dry_run)
+            source_update_result = update_feishu_task_rows(writeback_context.get("inputBase", base), [source_record_id], lark_cli, dry_run)
         except FeishuError as exc:
             source_update_result = {
                 "skipped": True,
@@ -481,7 +481,7 @@ def write_feishu_result(writeback_context: dict, source_session: dict, result: d
         "finishedAt": now_iso(),
         "answerTableId": answer_table_id,
         "sourceTableId": source_table_id,
-        "inputTableId": base["tableId"],
+        "inputTableId": writeback_context.get("inputBase", base)["tableId"],
         "sourceRecordId": source_record_id,
         "markCollected": bool(writeback_context.get("markCollected")),
         "answerCount": len(rows["answerRows"]),
